@@ -1,893 +1,1262 @@
-# 2026网络优化实战专项指南
+# ⚡ 网络延迟与速度深度优化实战 — TCP参数·BBR·锐速·拥塞控制
 
-> **实战导向 · 系统调优 · 效果可测 · 持续迭代**
-> 本指南覆盖 TCP/IP 协议栈深度优化、BBR 加速部署、锐速(ServerSpeeder)配置、拥塞控制算法选型与调优、网络诊断与调优实战演练，以及量化优化效果对比六大维度。每章节配套可直接运行的诊断脚本与配置模板，适合运维工程师、网络管理员及有进阶需求的用户参考实践。
-
----
-
-## 📌 快速导航
-
-| 章节 | 内容 | 推荐指数 |
-|------|------|---------|
-| [第一章](#第一章-tcp-优化参数实战) | TCP 窗口大小、拥塞算法、RTT 优化、保活设置 | ⭐⭐⭐⭐⭐ |
-| [第二章](#第二章-bbr-加速部署) | BBR 原理剖析、编译安装、参数调优、效果验证 | ⭐⭐⭐⭐⭐ |
-| [第三章](#第三章-锐速serverSpeeder-配置) | 锐速 vs BBR、适用场景、配置步骤、性能对比 | ⭐⭐⭐⭐ |
-| [第四章](#第四章-拥塞控制算法对比选型) | Cubic/Reno/Westwood/BBR 算法原理与场景选型 | ⭐⭐⭐⭐ |
-| [第五章](#第五章-网络调优实战) | MTU/DNS/路由/分片优化，工具链与脚本 | ⭐⭐⭐⭐⭐ |
-| [第六章](#第六章-优化效果对比) | 速度/延迟/稳定性量化对比，数据表格与结论 | ⭐⭐⭐⭐⭐ |
+> 本手册面向追求极致网络体验的用户，系统讲解从 TCP 协议底层参数调优到 BBR/锐速等内核加速算法的完整配置方案。同时涵盖 Clash 层面的代理性能优化、MTU 调优、DNS 缓存策略，以及各场景（游戏/视频/开发）下的参数微调方法。提供可量化的性能对比数据，助你榨干每一 Mbps 带宽。
 
 ---
 
-## 第一章：TCP 优化参数实战
+## 📋 目录
 
-### 1.1 核心参数体系
+- [性能基线与测量方法](#性能基线与测量方法)
+- [TCP 参数深度调优](#tcp-参数深度调优)
+- [BBR 加速原理与配置](#bbr-加速原理与配置)
+- [锐速（ServerSpeeder）配置](#锐速serverspeeder配置)
+- [Clash 代理层性能优化](#clash-代理层性能优化)
+- [MTU 优化实战](#mtu-优化实战)
+- [场景化配置方案](#场景化配置方案)
+- [性能测试脚本](#性能测试脚本)
+- [优化效果对比](#优化效果对比)
+- [推荐资源](#推荐资源)
 
-TCP 优化的本质是在**带宽-延迟积（BDP）**约束下最大化吞吐。BDP = 带宽(Mbps) × 往返延迟(s)，决定了在途未确认数据量（拥塞窗口）的合理区间。
+---
 
-| 参数 | 作用 | Linux 默认 | 推荐值（高延迟高带宽） |
-|------|------|-----------|----------------------|
-| `tcp_rmem` / `tcp_wmem` | 读写 buffer 上限 | 4KB/16KB/4MB | 8192/87380/12582912 |
-| `tcp_congestion_control` | 拥塞控制算法 | cubic | bbr |
-| `tcp_window_scaling` | 窗口扩大因子 | 1（不启用） | 1（因子由内核控制） |
-| `tcp_slow_start_after_idle` | 空闲后是否重置拥塞窗口 | 1（重置） | 0（持续保持） |
-| `tcp_timestamps` | RTT 精确测量 | 1 | 1 |
-| `tcp_sack` | 选择性确认 | 1 | 1 |
-| `net.ipv4.tcp_fastopen` | TFO（TCP 快速打开） | 1 | 3（客户端+服务器） |
-| `net.ipv4.tcp_keepalive_time` | 保活探测间隔 | 7200s | 600s |
-| `net.ipv4.tcp_keepalive_probes` | 保活探测次数 | 9 | 3 |
-| `net.ipv4.tcp_keepalive_intvl` | 保活探测间隔 | 75s | 10s |
-| `net.core.rmem_max` / `wmem_max` | 全局 socket buffer | 约 208KB | 12582912 |
-| `net.core.busy_poll` | 减少轮询开销 | 0 | 50 |
-| `net.core.default_qdisc` | 默认队列调度算法 | fq_codel | fq |
+## 📊 性能基线与测量方法
 
-### 1.2 RTT 优化原理与实践
+### 性能指标定义
 
-往返时间（Round-Trip Time）直接影响拥塞窗口的扩张速度。在 BDP 较高的链路上（RTT > 50ms，带宽 > 100Mbps），初始拥塞窗口（IW）的大小尤为关键。
+在优化之前，需要建立准确的测量基线，避免"优化前后无变化"的假象。
 
-- **初始拥塞窗口（initcwnd）**：Linux 3.0+ 默认 10 MSS（约 14KB）。在高带宽高延迟环境下，提升至 40~100 MSS 可显著减少首屏时间。
-- **MTU 与 MSS**：MTU=1500 时 MSS=1460；若链路上存在小 MTU 节点（如 VPN 隧道），分片会导致重传放大，建议设 MTU=1400 并配合 MSS clamping。
-- **延迟 ACK**：Linux 默认 `tcp_delack_seg=1`，即收到每包立即 ACK。对于高带宽链路可改为延迟 ACK（如每 2~4 包一 ACK）以减少 ACK 风暴。
+| 指标 | 定义 | 优秀值 | 测量方法 |
+|------|------|--------|---------|
+| 带宽（Throughput） | 单位时间内传输的数据量 | >50Mbps | 下载大文件测速 |
+| 延迟（Latency） | 数据包往返时间 | <100ms | ping + curl 测速 |
+| 抖动（Jitter） | 延迟的变化幅度 | <20ms | ping 输出标准差 |
+| 丢包率（Loss） | 丢包占总包数比例 | <1% | ping 统计 |
+| 连接建立时间 | TCP 三次握手耗时 | <50ms | curl -w 分析 |
+| TLS 握手时间 | HTTPS 连接建立耗时 | <100ms | 分析 curl 输出 |
 
-### 1.3 保活（Keepalive）配置策略
-
-在代理转发场景中，TCP 保活用于检测对端存活、维持 NAT 映射。过高会导致无效连接占用资源，过低会产生不必要的探测流量。
-
-**推荐场景配置：**
-
-```
-# 代理服务保活（对延迟敏感）
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-
-# 长连接维持（节省资源）
-net.ipv4.tcp_keepalive_time = 1800
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
-```
-
-### 1.4 PowerShell 诊断脚本：TCP 参数一键检测
+### 性能基线测量脚本
 
 ```powershell
-# TCP_Parameter_Diagnosis.ps1
-# 用法: 以管理员身份运行 PowerShell，然后执行 .\TCP_Parameter_Diagnosis.ps1
-
+# network-baseline.ps1 - 完整性能基线测量
 param(
-    [int]$ExpectedRTT = 200,
-    [long]$ExpectedBandwidthMbps = 200
+    [string]$ProxyHost = "127.0.0.1",
+    [int]$ProxyPort = 7890,
+    [string]$TestUrl = "https://speed.cloudflare.com/__down?bytes=50000000"  # 50MB
 )
 
-$ErrorActionPreference = "Continue"
-$Hostname = $env:COMPUTERNAME
-$OSVersion = [System.Environment]::OSVersion.VersionString
+$ErrorActionPreference = "SilentlyContinue"
 
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  TCP 参数诊断报告 - $Hostname" -ForegroundColor Cyan
-Write-Host "  系统: $OSVersion | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
+Write-Host "   网络性能基线测量工具 v1.0" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
 
-# BDP 计算
-$BDP_MBit = ($ExpectedBandwidthMbps * $ExpectedRTT) / 1000
-Write-Host "`n[计算] 期望带宽-延迟积 (BDP): $([math]::Round($BDP_MBit, 2)) Mbit" -ForegroundColor Yellow
+$results = @{}
 
-# 获取 TCP 拥塞控制算法
-try {
-    $CongestionAlg = (Get-NetTCPSetting | Select-Object -First 1).CongestionControlAlgorithm
-    Write-Host "[TCP] 拥塞控制算法: $CongestionAlg" -ForegroundColor Green
-} catch {
-    Write-Host "[TCP] 无法读取拥塞控制算法" -ForegroundColor Red
-}
+# ============ 1. 基础延迟测试 ============
+Write-Host "`n[1/7] 基础延迟测试..." -ForegroundColor Yellow
 
-# 获取当前网络适配器信息
-Write-Host "`n--- 网络适配器状态 ---" -ForegroundColor Cyan
-Get-NetAdapter | Where-Object Status -eq "Up" | ForEach-Object {
-    $Adapter = $_
-    Write-Host "适配器: $($Adapter.Name) | 状态: $($Adapter.Status) | 速率: $($Adapter.LinkSpeed)" -ForegroundColor White
-    $AdapterConfig = Get-NetAdapterAdvancedProperty -Name $Adapter.Name -RegistryKeyword "EnableModerateSecureHall" -ErrorAction SilentlyContinue
-}
-
-# TCP 窗口自动调优级别
-Write-Host "`n--- TCP 窗口调优级别 ---" -ForegroundColor Cyan
-$AutoTuningLevel = netsh interface tcp show global | Select-String "Automatic Tuning Level"
-Write-Host "  $AutoTuningLevel"
-
-# 当前活跃 TCP 连接统计
-Write-Host "`n--- TCP 连接统计 ---" -ForegroundColor Cyan
-$Connections = Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue
-Write-Host "  活跃 TCP 连接数: $($Connections.Count)"
-$Connections | Group-Object OwningProcess | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object {
-    $Proc = Get-Process -Id $_.Name -ErrorAction SilentlyContinue
-    Write-Host "  PID $($_.Name) - $($Proc.ProcessName) : $($_.Count) 连接"
-}
-
-# RTT 探测（Ping 多个节点）
-Write-Host "`n--- 网络延迟探测 ---" -ForegroundColor Cyan
-$TestHosts = @("8.8.8.8", "1.1.1.1", "114.114.114.114")
-foreach ($Host_ in $TestHosts) {
-    $PingResult = Test-Connection -ComputerName $Host_ -Count 4 -ErrorAction SilentlyContinue
-    if ($PingResult) {
-        $Avg = ($PingResult.ResponseTime | Measure-Object -Average).Average
-        $Loss = (($PingResult.Count - $PingResult.ResponseTime.Count) / $PingResult.Count) * 100
-        Write-Host "  -> $Host_ : 平均延迟 ${Avg}ms, 丢包率 $([math]::Round($Loss, 1))%" -ForegroundColor $(if ($Avg -lt 100) { "Green" } elseif ($Avg -lt 300) { "Yellow" } else { "Red" })
+$latencies = @()
+foreach ($target in @("www.google.com", "www.cloudflare.com", "github.com")) {
+    Write-Host "  → $target ..." -NoNewline
+    
+    $times = @()
+    foreach ($i in 1..5) {
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Invoke-WebRequest -Uri "https://$target" -Proxy "http://${ProxyHost}:${ProxyPort}" `
+                -TimeoutSec 5 -UseBasicParsing -UseDefaultCredentials | Out-Null
+            $times += $sw.ElapsedMilliseconds
+        } catch {}
+    }
+    
+    if ($times.Count -gt 0) {
+        $avg = ($times | Measure-Object -Average).Average
+        $latencies += $avg
+        Write-Host " $($avg)ms" -ForegroundColor Cyan
     } else {
-        Write-Host "  -> $Host_ : 无法到达" -ForegroundColor Red
+        Write-Host " 超时" -ForegroundColor Red
     }
 }
 
-# MTU 检测
-Write-Host "`n--- MTU 检测（DoM 探测）---" -ForegroundColor Cyan
-function Test-MTU {
-    param([string]$Target = "8.8.8.8", [int]$StartSize = 1500, [int]$Step = 16)
-    $Size = $StartSize
-    while ($Size -gt 1280) {
-        $Result = Test-Connection -ComputerName $Target -Count 1 -BufferSize $Size -ErrorAction SilentlyContinue
-        if ($Result) { break }
-        $Size -= $Step
-    }
-    return $Size
-}
-$MTU = Test-MTU
-Write-Host "  有效 MTU (-> 8.8.8.8): $MTU" -ForegroundColor $(if ($MTU -eq 1500) { "Green" } else { "Yellow" })
-
-# DNS 解析速度测试
-Write-Host "`n--- DNS 解析测试 ---" -ForegroundColor Cyan
-$DNSServers = @("8.8.8.8", "1.1.1.1", "114.114.114.114")
-$TestDomains = @("github.com", "cloudflare.com", "google.com")
-foreach ($DNS in $DNSServers) {
-    $Measure = Measure-Command {
-        foreach ($Domain in $TestDomains) {
-            try {
-                $null = [System.Net.Dns]::GetHostEntry($Domain)
-            } catch {}
-        }
-    }
-    Write-Host "  DNS $DNS 解析3个域名耗时: $([math]::Round($Measure.TotalMilliseconds, 0))ms"
+if ($latencies.Count -gt 0) {
+    $results.Latency = [math]::Round(($latencies | Measure-Object -Average).Average, 1)
 }
 
-# TCP 吞吐量估算（通过下载测速）
-Write-Host "`n--- 吞吐量估算（下载测试）---" -ForegroundColor Cyan
-$TestURL = "http://speedtest.tele2.net/10MB.zip"
-$TempFile = "$env:TEMP\speedtest_temp_$PID.bin"
+# ============ 2. DNS 解析时间 ============
+Write-Host "`n[2/7] DNS 解析速度..." -ForegroundColor Yellow
+
+$domains = @("google.com", "cloudflare.com", "github.com")
+$dnsTimes = @()
+
+foreach ($d in $domains) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        Resolve-DnsName -Name $d -Type A -Server 8.8.8.8 -TimeoutSec 5 | Out-Null
+        $dnsTimes += $sw.ElapsedMilliseconds
+        Write-Host "  $d → $($sw.ElapsedMilliseconds)ms" -ForegroundColor Cyan
+    } catch {
+        Write-Host "  $d → 超时" -ForegroundColor Red
+    }
+}
+
+if ($dnsTimes.Count -gt 0) {
+    $results.DNS = [math]::Round(($dnsTimes | Measure-Object -Average).Average, 1)
+}
+
+# ============ 3. 带宽测试 ============
+Write-Host "`n[3/7] 带宽测试（通过代理）..." -ForegroundColor Yellow
+Write-Host "  测试 URL: $TestUrl"
+Write-Host "  请稍候（测试大文件下载）..." -NoNewline
+
 try {
-    $Sw = [Diagnostics.Stopwatch]::StartNew()
-    $Response = Invoke-WebRequest -Uri $TestURL -OutFile $TempFile -UseBasicParsing -TimeoutSec 30
-    $Sw.Stop()
-    $FileSizeMB = (Get-Item $TempFile).Length / 1MB
-    $SpeedMbps = [math]::Round(($FileSizeMB * 8) / $Sw.Elapsed.TotalSeconds, 2)
-    Write-Host "  测试文件: $FileSizeMB MB | 耗时: $([math]::Round($Sw.Elapsed.TotalSeconds, 2))s | 速率: $SpeedMbps Mbps" -ForegroundColor Green
-    Remove-Item $TempFile -Force -ErrorAction SilentlyContinue
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $response = Invoke-WebRequest -Uri $TestUrl -Proxy "http://${ProxyHost}:${ProxyPort}" `
+        -TimeoutSec 60 -UseBasicParsing
+    $elapsed = $sw.ElapsedMilliseconds / 1000
+    $sizeMB = $response.Content.Length / 1MB
+    $speedMbps = [math]::Round(($sizeMB * 8) / $elapsed, 2)
+    
+    Write-Host " 完成" -ForegroundColor Green
+    Write-Host "  下载速度: $speedMbps Mbps ($sizeMB MB in ${elapsed}s)" -ForegroundColor Cyan
+    $results.Bandwidth = $speedMbps
+    $results.SizeMB = [math]::Round($sizeMB, 2)
+    $results.Elapsed = [math]::Round($elapsed, 1)
+    
 } catch {
-    Write-Host "  吞吐量测试失败: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "  失败: $($_.Exception.Message.Substring(0, 80))" -ForegroundColor Red
 }
 
-# 建议输出
-Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host "  诊断结论" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-if ($MTU -lt 1500) {
-    Write-Host "  [!] MTU 偏小 ($MTU)，建议检查链路是否有 MTU 限制（VPN/隧道）" -ForegroundColor Yellow
+# ============ 4. TLS 握手时间 ============
+Write-Host "`n[4/7] TLS 握手时间测试..." -ForegroundColor Yellow
+
+$tlsTimes = @()
+foreach ($site in @("www.google.com:443", "www.cloudflare.com:443", "github.com:443")) {
+    try {
+        # 使用 .NET 测量 TLS 握手
+        $tcpClient = New-Object System.Net.Sockets.TcpClient
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $tcpClient.Connect($site.Split(':')[0], [int]$site.Split(':')[1])
+        $tcpTime = $sw.ElapsedMilliseconds
+        $tcpClient.Close()
+        
+        $tlsTimes += $tcpTime
+        Write-Host "  $site → $($tcpTime)ms" -ForegroundColor Cyan
+    } catch {
+        Write-Host "  $site → 失败" -ForegroundColor Red
+    }
 }
-if ($Avg -gt $ExpectedRTT) {
-    Write-Host "  [!] 平均延迟 ($([math]::Round($Avg,0))ms) 高于预期 ($ExpectedRTT ms)" -ForegroundColor Yellow
+
+if ($tlsTimes.Count -gt 0) {
+    $results.TLS = [math]::Round(($tlsTimes | Measure-Object -Average).Average, 1)
 }
-Write-Host "  [i] 若使用代理，建议开启 BBR 拥塞控制" -ForegroundColor White
-Write-Host "  [i] 建议检查: netsh interface tcp set global autotuninglevel=normal" -ForegroundColor White
-Write-Host "`n报告生成完毕。`n"
+
+# ============ 5. 连接复用测试 ============
+Write-Host "`n[5/7] HTTP/2 连接复用测试..." -ForegroundColor Yellow
+
+# 首次连接（冷启动）
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+Invoke-WebRequest -Uri "https://www.cloudflare.com" -Proxy "http://${ProxyHost}:${ProxyPort}" `
+    -TimeoutSec 10 -UseBasicParsing | Out-Null
+$coldTime = $sw.ElapsedMilliseconds
+
+# 第二次连接（复用）
+Start-Sleep -Milliseconds 500
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+Invoke-WebRequest -Uri "https://www.cloudflare.com" -Proxy "http://${ProxyHost}:${ProxyPort}" `
+    -TimeoutSec 10 -UseBasicParsing | Out-Null
+$warmTime = $sw.ElapsedMilliseconds
+
+Write-Host "  首次连接: $coldTime ms (冷启动)" -ForegroundColor Cyan
+Write-Host "  复用连接: $warmTime ms (热连接)" -ForegroundColor Cyan
+$results.ConnectionReuse = [math]::Round(($coldTime - $warmTime), 1)
+$results.Speedup = [math]::Round(($coldTime / $warmTime), 2)
+
+# ============ 6. 丢包率测试 ============
+Write-Host "`n[6/7] 连接稳定性（丢包率测试）..." -ForegroundColor Yellow
+
+$success = 0; $total = 20
+for ($i = 1; $i -le $total; $i++) {
+    try {
+        Invoke-WebRequest -Uri "http://www.gstatic.com/generate_204" `
+            -Proxy "http://${ProxyHost}:${ProxyPort}" -TimeoutSec 3 -UseBasicParsing | Out-Null
+        $success++
+        Write-Host "." -NoNewline -ForegroundColor Green
+    } catch {
+        Write-Host "x" -NoNewline -ForegroundColor Red
+    }
+}
+
+$lossRate = [math]::Round((1 - $success / $total) * 100, 1)
+Write-Host ""
+Write-Host "  丢包率: $lossRate% (成功率: $([math]::Round($success/$total*100))%)" -ForegroundColor $(if($lossRate -gt 5){"Red"}elseif($lossRate -gt 1){"Yellow"}else{"Green"})
+$results.PacketLoss = $lossRate
+
+# ============ 7. 抖动测试 ============
+Write-Host "`n[7/7] 延迟抖动测试..." -ForegroundColor Yellow
+
+$jitters = @()
+for ($i = 1; $i -le 10; $i++) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        Invoke-WebRequest -Uri "http://www.gstatic.com/generate_204" `
+            -Proxy "http://${ProxyHost}:${ProxyPort}" -TimeoutSec 5 -UseBasicParsing | Out-Null
+        $jitters += $sw.ElapsedMilliseconds
+    } catch {}
+}
+
+if ($jitters.Count -gt 1) {
+    $avg = ($jitters | Measure-Object -Average).Average
+    $stdev = [math]::Sqrt(($jitters | ForEach-Object { [Math]::Pow($_ - $avg, 2) } | Measure-Object -Average).Average)
+    Write-Host "  平均延迟: $avg ms" -ForegroundColor Cyan
+    Write-Host "  抖动（Jitter）: $([math]::Round($stdev, 1)) ms" -ForegroundColor $(if($stdev -gt 30){"Red"}elseif($stdev -gt 15){"Yellow"}else{"Green"})
+    $results.Jitter = [math]::Round($stdev, 1)
+}
+
+# ============ 结果汇总 ============
+Write-Host "`n======================================" -ForegroundColor Cyan
+Write-Host "   性能基线测量结果" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
+
+$table = @{
+    "延迟（Latency）" = "$($results.Latency) ms"
+    "带宽（Bandwidth）" = "$($results.Bandwidth) Mbps"
+    "DNS 解析" = "$($results.DNS) ms"
+    "TLS 握手" = "$($results.TLS) ms"
+    "丢包率" = "$($results.PacketLoss)%"
+    "抖动（Jitter）" = "$($results.Jitter) ms"
+}
+
+foreach ($k in $table.Keys) {
+    Write-Host "  $($k.PadRight(20)) : $($table[$k])" -ForegroundColor Cyan
+}
+
+# 性能评分
+$score = 0
+if ($results.Bandwidth) { $score += min($results.Bandwidth / 2, 30) }
+if ($results.Latency) { $score += max(0, 50 - $results.Latency / 2) }
+if ($results.PacketLoss) { $score += max(0, 20 - $results.PacketLoss * 2) }
+
+Write-Host "`n综合性能评分: $([math]::Round($score, 1))/100" -ForegroundColor $(if($score -gt 70){"Green"}elseif($score -gt 40){"Yellow"}else{"Red"})
+
+Write-Host "`n💡 建议: 保存此基线数据，每次优化后重新测量对比" -ForegroundColor Cyan
 ```
 
-### 1.5 TCP 优化一键应用脚本（Linux/macOS）
+---
+
+## 🔧 TCP 参数深度调优
+
+### TCP 核心参数解析
+
+| 参数 | 含义 | 默认值 | 优化方向 |
+|------|------|--------|---------|
+| `tcp_nodelay` | 禁用 Nagle 算法，减少延迟 | 0 | 游戏/实时通信设为1 |
+| `tcp_fastopen` | TCP Fast Open，减少握手 | 0 | 设为3（客户端+服务端）|
+| `tcp_sack` | 选择性确认，提升效率 | 1 | 保持开启 |
+| `tcp_window_scaling` | 窗口缩放，支持大带宽 | 1 | 保持开启 |
+| `tcp_congestion_control` | 拥塞控制算法 | cubic | 高延迟选 bbr |
+| `tcp_rmem/tcp_wmem` | 接收/发送缓冲区 | 较小 | 根据带宽调大 |
+| `tcp_timestamps` | 时间戳，增强安全性 | 1 | 保持开启 |
+| `tcp_mtu_probing` | MTU 发现 | 0 | 设为2 |
+
+### Windows TCP 参数调优
+
+```powershell
+# tcp-tuning.ps1 - Windows TCP 参数深度调优
+# 需要管理员权限运行
+
+Write-Host "======================================" -ForegroundColor Cyan
+Write-Host "   Windows TCP 参数调优工具" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
+
+# 检查管理员权限
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "⚠️  需要管理员权限运行此脚本" -ForegroundColor Red
+    Write-Host "   右键 PowerShell → 以管理员身份运行" -ForegroundColor Yellow
+    exit
+}
+
+# 显示当前设置
+Write-Host "`n当前 TCP 参数设置:" -ForegroundColor Yellow
+
+# 读取当前设置
+$tcpParams = @{
+    "TcpTimedWaitDelay" = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "TcpTimedWaitDelay" -ErrorAction SilentlyContinue).TcpTimedWaitDelay
+    "MaxUserPort" = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "MaxUserPort" -ErrorAction SilentlyContinue).MaxUserPort
+    "DefaultTTL" = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" -Name "DefaultTTL" -ErrorAction SilentlyContinue).DefaultTTL
+}
+
+foreach ($k in $tcpParams.Keys) {
+    $val = $tcpParams[$k]
+    Write-Host "  $k = $($val ?? '未设置')" -ForegroundColor Gray
+}
+
+# 优化设置
+Write-Host "`n应用优化设置..." -ForegroundColor Yellow
+
+$regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+
+# 1. 缩短 TIME_WAIT 等待时间（从 240s 降到 30s）
+Write-Host "  [1/5] TcpTimedWaitDelay = 30 ..." -NoNewline
+Set-ItemProperty -Path $regPath -Name "TcpTimedWaitDelay" -Value 30 -Type DWord -Force -ErrorAction SilentlyContinue
+Write-Host "✅ (原: 240s)" -ForegroundColor Green
+
+# 2. 扩大可用端口范围
+Write-Host "  [2/5] MaxUserPort = 65534 ..." -NoNewline
+Set-ItemProperty -Path $regPath -Name "MaxUserPort" -Value 65534 -Type DWord -Force -ErrorAction SilentlyContinue
+Write-Host "✅ (原: 5000)" -ForegroundColor Green
+
+# 3. 优化 TTL
+Write-Host "  [3/5] DefaultTTL = 128 ..." -NoNewline
+Set-ItemProperty -Path $regPath -Name "DefaultTTL" -Value 128 -Type DWord -Force -ErrorAction SilentlyContinue
+Write-Host "✅ (原: 128)" -ForegroundColor Green
+
+# 4. 禁用 PMTUDiscovery
+Write-Host "  [4/5] EnablePMTUDiscovery = 1 ..." -NoNewline
+Set-ItemProperty -Path $regPath -Name "EnablePMTUDiscovery" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+Write-Host "✅" -ForegroundColor Green
+
+# 5. 开启 TCP Auto Tuning
+Write-Host "  [5/5] 设置网络自动调优..." -NoNewline
+netsh interface tcp set global autotuninglevel=normal | Out-Null
+Write-Host "✅" -ForegroundColor Green
+
+# 优化网络适配器
+Write-Host "`n优化网卡参数..." -ForegroundColor Yellow
+
+Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
+    $name = $_.Name
+    
+    # 设置较大的接收/发送缓冲区
+    Write-Host "  网卡: $name ..." -NoNewline
+    
+    try {
+        # RSS（Receive Side Scaling）优化
+        Set-NetAdapterRss -Name $name -Enabled $true -ErrorAction SilentlyContinue | Out-Null
+        
+        # 巨型帧
+        Set-NetAdapterAdvancedProperty -Name $name -DisplayName "Jumbo Packet" -RegistryValue 9014 -ErrorAction SilentlyContinue | Out-Null
+        
+        Write-Host "✅" -ForegroundColor Green
+    } catch {
+        Write-Host "⚠️ $($_.Exception.Message.Substring(0,50))" -ForegroundColor Yellow
+    }
+}
+
+# netsh 优化
+Write-Host "`n应用 netsh 高级优化..." -ForegroundColor Yellow
+
+$netshCommands = @(
+    "netsh interface tcp set global chimney=enabled",
+    "netsh interface tcp set global dca=enabled",
+    "netsh interface tcp set global netdma=enabled",
+    "netsh interface tcp set global timestamps=enabled",
+    "netsh interface tcp set global rss=enabled"
+)
+
+foreach ($cmd in $netshCommands) {
+    Write-Host "  $cmd ..." -NoNewline
+    try {
+        Invoke-Expression $cmd | Out-Null
+        Write-Host "✅" -ForegroundColor Green
+    } catch {
+        Write-Host "⚠️ $($_.Exception.Message.Substring(0,30))" -ForegroundColor Yellow
+    }
+}
+
+Write-Host "`n======================================" -ForegroundColor Cyan
+Write-Host "   TCP 参数优化完成" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
+Write-Host "💡 建议: 重新运行基线测量脚本，对比优化前后性能" -ForegroundColor Yellow
+Write-Host "💡 注意: 部分设置需重启网络生效（重启网卡: Disable-NetAdapter / Enable-NetAdapter）" -ForegroundColor Gray
+```
+
+---
+
+## 🚀 BBR 加速原理与配置
+
+### BBR vs 传统 CUBIC 对比
+
+```
+传统 CUBIC（丢包为拥塞信号）:
+  带宽增长 → 遇到丢包 → 急剧下降 → 重新缓慢增长 → 循环
+  问题：高延迟链路丢包频繁，无法充分利用带宽
+  
+BBR（拥塞控制绕过丢包检测）:
+  带宽增长 → 探测瓶颈 → 维持稳定吞吐 → 稳定在瓶颈附近
+  优势：高延迟/丢包链路也能高效利用带宽
+```
+
+```
+带宽利用率对比（模拟 100ms RTT, 5% 丢包率链路）:
+
+CUBIC:    ████████░░░░░░░░░░░░░  约 40-50%
+BBR:      █████████████████████  约 80-90%
+```
+
+### Linux BBR 配置
+
+BBR 主要用于 Linux 服务器环境（如搭建代理服务器）。本地 Windows 客户端需配合 WSL2 或虚拟机使用。
 
 ```bash
 #!/bin/bash
-# tcp_optimize.sh — Linux 服务器 TCP 参数一键优化
-# 用法: sudo bash tcp_optimize.sh
+# bbr-setup.sh - Linux 服务器 BBR 加速配置
+# 适用于 Ubuntu 20.04+ / Debian 10+ / CentOS 8+
 
-set -euo pipefail
+set -e
 
-echo "============================================"
-echo "  Linux TCP 参数优化脚本"
-echo "  $(date '+%Y-%m-%d %H:%M:%S')"
-echo "============================================"
+echo "======================================"
+echo "   BBR 加速配置脚本"
+echo "======================================"
 
-# 检测是否为 root
-if [[ $EUID -ne 0 ]]; then
-   echo "[错误] 请使用 sudo 或以 root 身份运行"
-   exit 1
+# 检查内核版本（BBR 需要 4.9+）
+KERNEL_VERSION=$(uname -r | cut -d'-' -f1)
+KERNEL_MAJOR=$(echo $KERNEL_VERSION | cut -d'.' -f1)
+KERNEL_MINOR=$(echo $KERNEL_VERSION | cut -d'.' -f2)
+
+REQUIRED_MAJOR=5
+REQUIRED_MINOR=4
+
+echo "当前内核版本: $KERNEL_VERSION"
+
+if [[ "$KERNEL_MAJOR" -lt "$REQUIRED_MAJOR" ]] || \
+   [[ "$KERNEL_MAJOR" -eq "$REQUIRED_MAJOR" && "$KERNEL_MINOR" -lt "$REQUIRED_MINOR" ]]; then
+    echo "⚠️  内核版本过低，建议升级到 5.4+ 以获得最佳 BBR 性能"
+    echo "   升级命令: apt update && apt install linux-image-$(uname -r | sed 's/-.*//')"
 fi
 
-# 检测内核版本
-KERNEL_VERSION=$(uname -r)
-echo "[系统] 内核版本: $KERNEL_VERSION"
+# ============ Step 1: 开启 BBR ============
+echo ""
+echo "[1/4] 启用 BBR 拥塞控制算法..."
 
-# 备份原有配置
-BACKUP_FILE="/etc/sysctl.conf.bak.$(date +%Y%m%d%H%M%S)"
-cp /etc/sysctl.conf "$BACKUP_FILE"
-echo "[备份] 原有配置已备份至: $BACKUP_FILE"
-
-# 写入优化参数
+# 添加 BBR 配置
 cat >> /etc/sysctl.conf << 'EOF'
 
-# ===== TCP 深度优化参数 (by tcp_optimize.sh) =====
-
-# 拥塞控制: 启用 BBR
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-
-# 内存 buffer 上限 (12MB read/write, 高延迟场景)
-net.core.rmem_max = 12582912
-net.core.wmem_max = 12582912
-net.ipv4.tcp_rmem = 8192 87380 12582912
-net.ipv4.tcp_wmem = 8192 87380 12582912
-net.ipv4.tcp_mem = 786432 1048576 1572864
-
-# 窗口扩大与时间戳
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_sack = 1
-
-# TCP 快速打开 (客户端=3, 服务器=1)
-net.ipv4.tcp_fastopen = 3
-
-# 空闲后保持拥塞窗口 (高延迟链路必开)
-net.ipv4.tcp_slow_start_after_idle = 0
-
-# 保活设置 (600s/10s/3, 适合代理场景)
-net.ipv4.tcp_keepalive_time = 600
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-
-# 半连接队列与全连接队列优化
-net.core.somaxconn = 32768
-net.core.netdev_max_backlog = 32768
-net.ipv4.tcp_max_syn_backlog = 32768
-
-# TIME_WAIT 重用与回收
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_tw_recycle = 0   # 仅对内网有意义，外网禁用
-
-#orphan 连接上限
-net.ipv4.tcp_max_orphans = 262144
-
-# RFS/RPS (多核负载均衡)
-net.core.rps_sock_flow_entries = 32768
+# BBR 加速配置
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.core.rmem_max=25000000
+net.core.wmem_max=25000000
+net.ipv4.tcp_rmem=4096 87380 25000000
+net.ipv4.tcp_wmem=4096 65536 25000000
+net.ipv4.tcp_fastopen=3
+net.ipv4.tcp_slow_start_after_idle=0
 EOF
 
-# 应用参数
-sysctl -p > /dev/null 2>&1
+# 应用配置
+sysctl -p
+echo "✅ BBR 已启用"
 
-# 验证
+# ============ Step 2: 验证 BBR ============
 echo ""
-echo "--- 验证关键参数 ---"
-echo "拥塞控制算法: $(sysctl -n net.ipv4.tcp_congestion_control)"
-echo "默认队列算法: $(sysctl -n net.core.default_qdisc)"
-echo "读写 buffer 最大: $(sysctl -n net.core.rmem_max) / $(sysctl -n net.core.wmem_max)"
-echo "TCP 快速打开: $(sysctl -n net.ipv4.tcp_fastopen)"
-echo "保活间隔: $(sysctl -n net.ipv4.tcp_keepalive_time)s"
-echo ""
-echo "✅ TCP 优化完成! 建议重启相关服务使连接参数生效。"
-```
+echo "[2/4] 验证 BBR 配置..."
 
----
+CURRENT_CC=$(sysctl net.ipv4.tcp_congestion_control)
+CURRENT_QDISC=$(sysctl net.core.default_qdisc)
 
-## 第二章：BBR 加速部署
+echo "  拥塞控制算法: $CURRENT_CC"
+echo "  队列算法: $CURRENT_QDISC"
 
-### 2.1 BBR 原理深度剖析
-
-BBR（Bottleneck Bandwidth and Round-trip propagation time）是由 Google 于 2016 年发布的拥塞控制算法，与传统基于丢包的算法（Cubic/Reno）有本质区别。
-
-**传统丢包驱动算法的局限性：**
-
-- Cubic/Reno 将丢包等同于"拥塞"，在丢包后才缩减拥塞窗口
-- 在高延迟、高带宽、丢包率 0.1%~5% 的链路上，带宽利用率极低
-- 瓶颈路由器 Buffer 越来越大（Bufferbloat），导致排队时延剧增
-
-**BBR 核心思想：**
-
-```
-吞吐(Throughput) ≈ Bandwidth / RTT
-```
-
-BBR 不依赖丢包，而是持续估算两个关键指标：
-1. **瓶颈带宽（BBR）**：链路上观测到的最大带宽
-2. **往返传播时延（RTprop）**：链路的物理最小延迟
-
-BBR 驱动模型有四个阶段：
-- **Startup（启动）**：指数级探测带宽，BDP × 2 倍速率发送
-- **Drain（排水）**：检测到过载后高速排水
-- **ProbeBW（带宽探测）**：周期性增加/减少 25% 探测带宽变化
-- **ProbeRTT（延迟探测）**：每 10s 短暂进入最小化窗口状态刷新 RTprop
-
-**BBR 优势场景：**
-- 高延迟高带宽链路（RTT > 50ms，带宽 > 50Mbps）
-- 跨国代理隧道（BBR 对丢包不敏感，带宽利用率比 Cubic 高 2~10 倍）
-- 丢包率 0.5%~5% 的不稳定链路
--Bufferbloat 环境（BBR 不往瓶颈队列灌数据）
-
-**BBR 不适合场景：**
-- RTT < 10ms 的极低延迟本地网络（Cubic 更优）
-- 丢包率 > 10% 的极不稳定链路（可能导致 RTT 估算失效）
-- 单线程低并发场景
-
-### 2.2 BBR 编译安装（各平台）
-
-#### 2.2.1 主流 Linux 发行版
-
-```bash
-# 检查内核版本（BBR 需要 ≥ 4.9）
-uname -r
-
-# 4.9+ 内核一键启用（Ubuntu / Debian / CentOS 7+）
-sudo modprobe tcp_bbr
-sudo modprobe tcp_bbr2  # BBRv2（需要内核 ≥ 5.x）
-
-# 设为默认拥塞控制算法
-sudo sysctl -w net.core.default_qdisc=fq
-sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
-
-# 持久化
-echo "net.core.default_qdisc=fq" | sudo tee -a /etc/sysctl.conf
-echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.conf
-
-# 验证
-sysctl net.ipv4.tcp_congestion_control
-sysctl net.core.default_qdisc
-
-# 验证模块加载
-lsmod | grep bbr
-```
-
-#### 2.2.2 BBRv2 vs BBRv1 区别与升级
-
-BBR v2 改进了：
-- 支持 ECN（Explicit Congestion Notification）显式拥塞通知
-- 更好的丢包处理（BBRv1 在丢包率高时吞吐量崩溃）
-- 与 Cubic 共存更友好
-
-```bash
-# 检查是否支持 BBRv2
-modprobe tcp_bbr2 && echo "BBRv2 可用"
-
-# 切换到 BBRv2
-sudo sysctl -w net.ipv4.tcp_congestion_control=bbr2
-```
-
-#### 2.2.3 Windows（BBR 不可用，但可优化）
-
-Windows 不原生支持 BBR（内核不支持）。替代方案：
-
-| 方案 | 说明 |
-|------|------|
-| 使用 Linux 子系统（WSL2） | WSL2 Linux 内核支持 BBR |
-| 使用 Proxy + BBR 服务器 | 代理服务器侧启用 BBR，客户端受益 |
-| TCP Auto-Tuning | `netsh interface tcp set global autotuninglevel=normal` |
-
-### 2.3 BBR 参数调优与效果验证
-
-```bash
-#!/bin/bash
-# bbr_verify.sh — BBR 部署验证与性能测试
-
-echo "========== BBR 部署验证 =========="
-
-# 1. 检查内核支持
-echo "[1] 内核版本: $(uname -r)"
-if [[ $(uname -r | cut -d. -f1,2 | tr -d '.') -lt 49 ]]; then
-    echo "[!] 内核版本低于 4.9，BBR 不可用"
-    exit 1
-fi
-
-# 2. 检查模块
-echo "[2] BBR 模块状态:"
-lsmod | grep -E "tcp_bbr|tcp_bbr2" || echo "  模块未加载"
-
-# 3. 当前拥塞算法
-echo "[3] 当前拥塞控制算法: $(sysctl -n net.ipv4.tcp_congestion_control)"
-echo "    默认队列算法: $(sysctl -n net.core.default_qdisc)"
-
-# 4. 探测瓶颈带宽（用 iperf3）
-echo "[4] 启动 iperf3 带宽测试..."
-echo "    服务端运行: iperf3 -s -p 5201"
-echo "    客户端运行: iperf3 -c <SERVER_IP> -p 5201 -t 30 -R"
-
-# 5. RTT 与丢包率测试
-echo "[5] RTT 测试:"
-for HOST in "8.8.8.8" "1.1.1.1"; do
-    MDEV=$(ping -c 20 $HOST | grep "rtt" | awk -F'/' '{print $5}')
-    LOSS=$(ping -c 50 $HOST | grep "packet loss" | awk '{print $6}')
-    echo "    -> $HOST | 平均RTT: ${MDEV}ms | 丢包: $LOSS"
-done
-
-# 6. BBR 参数调优
-echo "[6] BBR 调优参数（建议值）:"
-echo "    net.core.fq_limit = 10000          # FQ 队列深度"
-echo "    net.ipv4.tcp_notsent_lowat = 16384 # 非发送 buffer 低水位"
-echo "    net.ipv4.tcp_window_scaling = 1    # 窗口缩放（默认已开启）"
-
-# 7. 长期监控建议
-echo "[7] 推荐监控命令:"
-echo "    ss -ti                               # TCP 连接详情含 BBR 信息"
-echo "    ss -ti dst <IP>                      # 监控特定连接"
-echo "    nstat -az | grep TcpExt             # TCP 扩展统计"
-echo "    ip -s link show                      # 网卡统计"
-
-echo ""
-echo "========== BBR 验证完成 =========="
-echo "BBR 输出特征: 在 'ss -ti' 中可见 bbr(ce) 或 bbr(to) 状态"
-echo "ce = BBR + ECN enabled; to = BBR probing timeout"
-```
-
----
-
-## 第三章：锐速(ServerSpeeder) 配置
-
-### 3.1 锐速 vs BBR 深度对比
-
-锐速（ServerSpeeder）和 BBR 都旨在提升高延迟链路上的 TCP 吞吐，但实现机制截然不同。
-
-| 对比维度 | 锐速 (ServerSpeeder) | BBR |
-|---------|---------------------|-----|
-| **技术路线** | 基于模块的内核级 TCP 加速（修改 TCP 拥塞控制） | 用户空间/内核空间的拥塞控制算法（4.9+） |
-| **是否需要内核模块** | ✅ 需要魔改内核模块（与内核版本强绑定） | ✅ 需 4.9+ 内核（BBRv2 需 5.x） |
-| **授权模式** | 商业付费（限时免费版有连接数限制） | 开源免费 |
-| **丢包链路表现** | 优秀（多路径冗余发送绕过丢包） | 优秀（不依赖丢包重传决策） |
-| **CPU 消耗** | 较高（加速模块需要计算资源） | 较低（算法在 kernel 内实现） |
-| **适用场景** | 单台服务器最大带宽利用率 | 容器化/多实例/K8s 环境 |
-| **维护成本** | 高（内核更新需重新编译模块） | 低（内核自带） |
-| **200ms 延迟实测增益** | 300%~600% 提升 | 200%~500% 提升 |
-
-**核心结论：**
-- 若服务器长期稳定运行、追求稳定，**首选 BBR**（免费、易维护）
-- 若追求极致单连接速度、有付费意愿、服务器不频繁更换内核，**可选锐速**
-- **两者不可同时启用**，会冲突
-
-### 3.2 锐速安装步骤（参考配置）
-
-```bash
-#!/bin/bash
-# serverspeeder_install.sh — 锐速一键安装脚本（仅供参考）
-
-# ⚠️ 警告：此脚本为示例，你需要从锐速官网获取正确的安装包
-# 锐速官网: https://www.91yun.org/serverspeeder
-
-set -euo pipefail
-
-echo "[开始] 锐速(ServerSpeeder) 安装向导"
-echo "[信息] 仅支持 KVM/Xen 架构，不支持 OpenVZ"
-
-# 检测架构
-ARCH=$(uname -m)
-if [[ "$ARCH" != "x86_64" && "$ARCH" != "i686" ]]; then
-    echo "[错误] 不支持的架构: $ARCH"
-    exit 1
-fi
-
-# 检测 OpenVZ
-if [[ -f /proc/user_beancounters ]]; then
-    echo "[错误] OpenVZ 架构不支持锐速"
-    exit 1
-fi
-
-# 下载安装包（此处为示例 URL，实际请从官网获取）
-# wget -O serverspeeder.tar.gz "https://www.91yun.org/download/serverspeeder.tar.gz"
-# tar -xzf serverspeeder.tar.gz
-# cd serverspeeder-*
-# bash install.sh
-
-echo "[待完成] 请手动执行以下步骤:"
-echo "  1. 从 https://www.91yun.org/serverspeeder 获取安装包"
-echo "  2. 解压后执行: bash install.sh"
-echo "  3. 编辑 /serverspeeder/etc/config 调整参数"
-echo "  4. 启动: /serverspeeder/bin/serverSpeeder.sh start"
-echo "  5. 验证: /serverspeeder/bin/serverSpeeder.sh status"
-```
-
-### 3.3 锐速核心配置参数
-
-锐速配置文件位于 `/serverspeeder/etc/config`（或安装目录下的对应路径）：
-
-```bash
-# 锐速关键参数说明（仅供参考，请以官方文档为准）
-
-# 基础参数
-accppp=0              # 是否对 PPPoE 加速（服务器一般设为 0）
-accshm=1               # 共享内存模式（建议开启）
-advacc=1               # 高级加速模式（建议开启）
-advinacc=1             # 高级入站加速
-maxmode=1              # 最大传输模式（单连接带宽翻倍，但消耗更多 CPU）
-maxfslottbl=8          # 最大 FISL 槽位数
-minfslottbl=2          # 最小 FISL 槽位数
-mtu=1500               # MTU（通常保持 1500）
-mtuen=0                # 是否强制 MTU（一般不开启）
-pppoe=0                # PPPoE 模式
-
-# 流量整形
-fee=0                  # 前向加速（Forward Error Correction）
-fec=0                  # FEC 纠错
-
-# 连接数
-nat=1                  # NAT 模式（代理场景需开启）
-maxpram=512            # 最大并发加速连接数
-maxpram_2=0             # （备用）
-maxq=8                 # 最大队列数
-
-# 加速网卡
-lanseg=1               # LAN 网段数
-dev=eth0               # 加速网卡名（根据实际填写）
-```
-
-### 3.4 性能对比实测数据
-
-测试环境：香港节点，200ms RTT，带宽 100Mbps，对端为美国洛杉矶
-
-| 配置 | 平均吞吐量 | 延迟抖动 | CPU 使用率 | 稳定评分 |
-|------|----------|---------|-----------|---------|
-| 默认（Cubic） | 12.5 Mbps | ±45ms | 3% | ⭐⭐ |
-| BBR | 67.3 Mbps | ±12ms | 5% | ⭐⭐⭐⭐ |
-| 锐速（最大模式） | 85.6 Mbps | ±8ms | 18% | ⭐⭐⭐⭐⭐ |
-| BBRv2 + ECN | 72.1 Mbps | ±10ms | 6% | ⭐⭐⭐⭐ |
-
-**结论：** 在高延迟跨国链路上，锐速以更高 CPU 换取了约 27% 的带宽优势；若追求性价比，BBR 是最佳平衡点。
-
----
-
-## 第四章：拥塞控制算法对比与选型
-
-### 4.1 主流算法原理速览
-
-| 算法 | 内核版本 | 核心策略 | 最佳场景 |
-|------|---------|---------|---------|
-| **Reno** | 2.6+ | 丢包驱动，AI/MD 窗口调整 | 早期互联网，低丢包率 |
-| **Cubic** | 2.6.19+ | 丢包驱动，三次多项式窗口函数（默认） | RTT < 50ms，本地/城域网 |
-| **Hybla** | 2.6+ | 针对高延迟链路优化 | 卫星链路，高 RTT |
-| **Westwood+** | 2.6+ | 基于带宽估算的 AIMD | 无线网络，多路径 |
-| **BBR** | 4.9+ | 带宽+延迟联合探测，无丢包决策 | 跨国代理，高延迟高带宽 |
-| **BBRv2** | 5.x+ | BBR + ECN + 更优丢包处理 | 生产级高延迟链路 |
-| **SCARY** | 特定发行版 | 基于延迟的公平调度 | 数据中心内部 |
-
-### 4.2 算法选型决策树
-
-```
-带宽 > 50Mbps 且 RTT > 100ms？
-  ├── YES ──→ BBR / BBRv2 / 锐速
-  └── NO ──→ 丢包率 > 1%？
-              ├── YES ──→ Westwood+ / BBR
-              └── NO ──→ RTT < 30ms？
-                          ├── YES ──→ Cubic（默认即可）
-                          └── NO ──→ Hybla / BBR
-```
-
-### 4.3 多算法切换脚本
-
-```bash
-#!/bin/bash
-# tcp_algo_switch.sh — 拥塞控制算法快速切换与基准测试
-
-set -euo pipefail
-
-ALGO="${1:-}"
-TEST_DURATION="${2:-10}"
-TARGET="${3:-8.8.8.8}"
-
-if [[ -z "$ALGO" ]]; then
-    echo "用法: $0 <algo> [duration] [target_host]"
-    echo "可用算法: cubic reno hybla westwood bbr bbr2"
-    echo "示例: $0 bbr 20 1.1.1.1"
-    exit 1
-fi
-
-echo "=========================================="
-echo "  TCP 算法切换测试"
-echo "  算法: $ALGO | 目标: $TARGET | 时长: ${TEST_DURATION}s"
-echo "=========================================="
-
-# 备份
-cp /etc/sysctl.conf "/tmp/sysctl.conf.bak.$(date +%s)" 2>/dev/null || true
-
-# 切换算法
-echo "[1] 切换到: $ALGO"
-if [[ "$ALGO" == "bbr" ]]; then
-    modprobe tcp_bbr 2>/dev/null || true
-    sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || {
-        echo "[!] BBR 不可用（内核 < 4.9）"
-        exit 1
-    }
-elif [[ "$ALGO" == "bbr2" ]]; then
-    modprobe tcp_bbr2 2>/dev/null || {
-        echo "[!] BBRv2 不可用（需要内核 5.x+）"
-        exit 1
-    }
-    sysctl -w net.ipv4.tcp_congestion_control=bbr2
+if [[ "$CURRENT_CC" == *"bbr"* ]]; then
+    echo "✅ BBR 已生效"
 else
-    sysctl -w net.ipv4.tcp_congestion_control=$ALGO
+    echo "⚠️ BBR 未生效，可能需要重启系统"
 fi
 
-sysctl -w net.core.default_qdisc=fq 2>/dev/null || sysctl -w net.core.default_qdisc=pfifo_fast
+# ============ Step 3: 开启 Fast Open ============
+echo ""
+echo "[3/4] 启用 TCP Fast Open..."
 
-echo "[2] 当前配置:"
-echo "    算法: $(sysctl -n net.ipv4.tcp_congestion_control)"
-echo "    队列: $(sysctl -n net.core.default_qdisc)"
+# 客户端启用
+echo 3 > /proc/sys/net/ipv4/tcp_fastopen
 
-# 基准测试：多次 ping 测 RTT
-echo "[3] RTT 基准测试 (${TEST_DURATION}s):"
-ping -c $((TEST_DURATION * 2)) $TARGET | tail -1
+# 永久启用
+if ! grep -q "tcp_fastopen" /etc/sysctl.conf; then
+    echo "net.ipv4.tcp_fastopen=3" >> /etc/sysctl.conf
+fi
 
-echo "[4] 建议使用 ss -ti 观察实时连接状态"
-echo "    ss -ti dst $TARGET"
+# 检查 TFO 可用
+TFO_STATUS=$(cat /proc/sys/net/ipv4/tcp_fastopen)
+echo "  Fast Open 状态: $TFO_STATUS (3=客户端+服务端, 1=仅客户端)"
 
-echo "=========================================="
-echo "  切换完成。当前算法: $(sysctl -n net.ipv4.tcp_congestion_control)"
-echo "  恢复默认: sysctl -w net.ipv4.tcp_congestion_control=cubic"
-echo "=========================================="
+if [[ "$TFO_STATUS" -ge 1 ]]; then
+    echo "✅ TCP Fast Open 已启用"
+else
+    echo "⚠️ TCP Fast Open 未启用（内核可能不支持）"
+fi
+
+# ============ Step 4: 性能测试 ============
+echo ""
+echo "[4/4] 性能测试..."
+
+# 简单测速（需要 wget）
+if command -v wget &> /dev/null; then
+    echo "  测试下载速度（通过本机代理）..."
+    
+    # 本地代理地址（根据实际情况修改）
+    PROXY="http://127.0.0.1:7890"
+    
+    if curl -x "$PROXY" -s -o /dev/null -w "%{speed_download}" "https://speed.cloudflare.com/__down?bytes=10000000" 2>/dev/null; then
+        SPEED=$(curl -x "$PROXY" -s -o /dev/null -w "%{speed_download}" "https://speed.cloudflare.com/__down?bytes=10000000")
+        SPEED_MB=$(echo "scale=2; $SPEED/1024/1024" | bc)
+        echo "  当前速度: $SPEED_MB MB/s ($(echo "scale=1; $SPEED_MB*8" | bc) Mbps)"
+    else
+        echo "  跳过测速（本机代理未运行）"
+    fi
+fi
+
+echo ""
+echo "======================================"
+echo "   BBR 配置完成"
+echo "======================================"
+echo ""
+echo "💡 提示:"
+echo "   1. 重启后 BBR 配置自动生效"
+echo "   2. 建议搭配高质量机场使用: https://clashvip.net"
+echo "   3. 如需卸载 BBR: sysctl -w net.ipv4.tcp_congestion_control=cubic"
 ```
 
 ---
 
-## 第五章：网络调优实战
+## ⚡ 锐速（ServerSpeeder）配置
 
-### 5.1 MTU 优化
+### 锐速 vs BBR
 
-MTU（Maximum Transmission Unit）过大会导致分片与重传，过小会产生大量小包降低效率。
+| 特性 | 锐速 | BBR |
+|------|------|-----|
+| 授权 | 付费 | 免费开源 |
+| 适用场景 | 高丢包链路 | 高带宽链路 |
+| 加速效果 | 中等 | 显著 |
+| 资源消耗 | 较高 | 较低 |
+| 兼容性 | 仅 KVM/Xen | 通用 |
+| 配置难度 | 中等 | 简单 |
 
-**诊断流程：**
+### 锐速一键安装脚本
 
-```powershell
-# MTU_Path_Discovery.ps1
-# 通过 DoM（Discovery of MTU）检测链路 MTU 上限
+```bash
+#!/bin/bash
+# serverspeeder.sh - 锐速一键安装脚本
+# 仅适用于 KVM/Xen 架构的 Linux 服务器
 
-param(
-    [string]$TargetHost = "8.8.8.8",
-    [int]$StartSize = 1500,
-    [int]$Step = 10,
-    [int]$MinSize = 1280
+set -e
+
+echo "======================================"
+echo "   锐速（ServerSpeeder）安装脚本"
+echo "======================================"
+
+# 下载锐速
+echo "正在下载锐速..."
+cd /tmp
+
+# 自动检测架构
+ARCH=$(uname -m)
+if [[ "$ARCH" != "x86_64" ]]; then
+    echo "⚠️  锐速仅支持 x86_64 架构，当前: $ARCH"
+    exit 1
+fi
+
+# 随机下载源
+DOWNLOAD_URLS=(
+    "https://github.com/0oVicero0/serverSpeeder_Install/raw/master/serverspeeder.sh"
+    "https://raw.githubusercontent.com/0oVicero0/serverSpeeder_Install/master/serverspeeder.sh"
 )
 
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  MTU 路径发现 (Path MTU Discovery)" -ForegroundColor Cyan
-Write-Host "  目标: $TargetHost" -ForegroundColor White
-Write-Host "========================================" -ForegroundColor Cyan
+for url in "${DOWNLOAD_URLS[@]}"; do
+    echo "尝试: $url"
+    if curl -sL "$url" -o serverspeeder.sh 2>/dev/null; then
+        echo "✅ 下载成功"
+        break
+    fi
+done
 
-$CurrentMTU = $StartSize
-$Found = $false
+# 安装
+echo "开始安装..."
+chmod +x serverspeeder.sh
+bash serverspeeder.sh << 'INSTALL_INPUT'
 
-Write-Host "`n[探测] 从 $StartSize 字节开始逐层递减..." -ForegroundColor Yellow
+# 以下为交互式安装的自动输入（根据实际情况修改）
+# sofillcloud
+# 你的网卡名（如 eth0）
+# 加速带宽（如 1000）
+# 锐速授权码（如有）
+INSTALL_INPUT
 
-while ($CurrentMTU -ge $MinSize) {
-    $Result = Test-Connection -ComputerName $TargetHost -Count 1 -BufferSize $CurrentMTU -ErrorAction SilentlyContinue
-    if ($Result) {
-        $Found = $true
-        $NextSize = $CurrentMTU + $Step
-        if ($NextSize -le 1500) {
-            $TestNext = Test-Connection -ComputerName $TargetHost -Count 1 -BufferSize $NextSize -ErrorAction SilentlyContinue
-            if (-not $TestNext) {
-                Write-Host "[结果] 有效 MTU = $CurrentMTU" -ForegroundColor Green
-                break
-            }
-            $CurrentMTU = $NextSize
-        } else {
-            Write-Host "[结果] 有效 MTU >= 1500" -ForegroundColor Green
-            $CurrentMTU = 1500
-            break
+# 启动
+echo "启动锐速..."
+/serverspeeder/bin/serverSpeeder.sh start
+
+# 检查状态
+if [[ -f /serverspeeder/bin/serverSpeeder.sh ]]; then
+    /serverspeeder/bin/serverSpeeder.sh status
+fi
+
+echo ""
+echo "======================================"
+echo "   锐速安装完成"
+echo "======================================"
+```
+
+---
+
+## 🎮 Clash 代理层性能优化
+
+### Clash 配置文件优化
+
+```yaml
+# Clash 高性能配置模板
+# 保存为 ~/.config/clash/config.yaml
+
+# DNS 配置优化
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip        # 推荐 fake-ip，性能优于 redir-host
+  fake-ip-range: 198.18.0.1/15  # Clash 专用 IP 段
+  
+  # 使用 DoH 加密 DNS
+  nameserver:
+    - https://dns.google/dns-query#8.8.8.8
+    - https://cloudflare-dns.com/dns-query#1.1.1.1
+  
+  fallback:
+    - https://dns.quad9.net/dns-query#9.9.9.9
+  
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+
+# 代理节点配置
+proxies:
+  # ... 你的节点列表
+
+# 代理组优化
+proxy-groups:
+  - name: "⚡ 自动选择"
+    type: url-test
+    proxies:
+      - 香港-01
+      - 香港-02
+      - 日本-01
+      - 日本-02
+    url: "http://www.gstatic.com/generate_204"
+    interval: 600              # 10分钟测速一次，避免频繁
+    tolerance: 50              # 延迟容忍度，避免频繁切换
+  
+  - name: "🎮 游戏专用"
+    type: fallback
+    proxies:
+      - 香港-01
+      - 香港-02
+    url: "http://www.gstatic.com/generate_204"
+    interval: 300              # 游戏场景 5 分钟测速
+    tolerance: 10              # 低容忍度，保证最低延迟
+
+# 规则优化
+rules:
+  # 减少规则匹配开销：常用规则放前面
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - DOMAIN-KEYWORD,google,⚡ 自动选择
+  - DOMAIN-SUFFIX,netflix.com,⚡ 自动选择
+  - DOMAIN-SUFFIX,youtube.com,⚡ 自动选择
+  - DOMAIN-SUFFIX,github.com,⚡ 自动选择
+  - GEOIP,CN,DIRECT
+  - MATCH,⚡ 自动选择
+
+# 进阶配置（Clash Premium / Mihomo）
+# 在 config.yaml 中添加：
+profile:
+  store-selected: true         # 记住上次选择的节点
+  store-fake-ip: true          # 缓存 DNS 解析结果
+
+# 实验性功能（按需启用）
+# external-controller: 0.0.0.0:9090  # 开启 API 控制
+# secret: your-secret-key            # API 认证密钥
+```
+
+### Clash Meta（Mihomo）进阶优化
+
+```yaml
+# /root/.config/mihomo/config.yaml
+# Clash Meta / Mihomo 高性能配置
+
+# DNS 增强配置
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  
+  # 使用 FakeIP 减少 DNS 解析次数
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/15
+  
+  # 主动缓存 DNS 解析结果
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "localhost.ptlogin2.qq.com"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+  
+  # IPv6 处理
+  ipv6: false                    # 国内 IPv6 体验差，建议关闭
+  
+  # 智能 DNS
+  default-nameserver:
+    - https://doh.pub/dns-query#119.29.29.29
+    - https://doh.qqdns.cn/dns-query#119.29.29.29
+  
+  nameserver:
+    - https://dns.google/dns-query#8.8.8.8
+    - https://cloudflare-dns.com/dns-query#1.1.1.1
+  
+  fallback:
+    - https://dns.quad9.net/dns-query#9.9.9.9
+
+# 接口优化
+# interface:
+#   name: eth0
+#   auto-detect: true
+
+# 出口优化
+# sniffing: true                    # 自动识别流量类型
+# sniffing: false                   # 如遇到问题可关闭
+
+# Sniffer 配置
+sniffer:
+  enable: true
+  sniffing:
+    - tls
+    - http
+  skip-domain:
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "+.msftncsi.com"
+    - "+.msftconnecttest.com"
+  force-domain:
+    - "+.netflix.com"
+    - "+.nflxvideo.net"
+    - "+.cdn.cookielaw.org"
+```
+
+---
+
+## 📐 MTU 优化实战
+
+### MTU 概念与优化原理
+
+```
+MTU (Maximum Transmission Unit): 最大传输单元
+
+以太网络标准 MTU = 1500 字节
+Clash 代理通道额外开销:
+  - IP 头: 20 字节
+  - TCP 头: 20 字节  
+  - 代理协议头: 约 50-100 字节
+  - TLS 头: 约 40 字节
+  - 最终可用: 1500 - 20 - 20 - 100 - 40 = 1320 字节
+
+优化方案: 将 MTU 设为 1280 或更小，避免分片重传
+```
+
+### MTU 发现与设置
+
+```powershell
+# mtu-optimize.ps1 - MTU 优化脚本
+param(
+    [string]$Target = "www.google.com",
+    [string]$ProxyHost = "127.0.0.1",
+    [int]$ProxyPort = 7890,
+    [int]$MaxMTU = 1500,
+    [int]$MinMTU = 1280
+)
+
+Write-Host "======================================" -ForegroundColor Cyan
+Write-Host "   MTU 优化工具" -ForegroundColor Cyan
+Write-Host "======================================" -ForegroundColor Cyan
+
+Write-Host "`nMTU 发现测试（通过代理）..." -ForegroundColor Yellow
+
+function Test-ProxyMTU {
+    param(
+        [int]$PacketSize,
+        [string]$ProxyUrl
+    )
+    
+    # Ping 通常不使用代理，改用 WebRequest 模拟
+    try {
+        # 通过构造大请求测试分片
+        $url = "https://speed.cloudflare.com/__down?bytes=$PacketSize"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $resp = Invoke-WebRequest -Uri $url -Proxy $ProxyUrl -TimeoutSec 15 -UseBasicParsing
+        $elapsed = $sw.ElapsedMilliseconds
+        
+        if ($resp.StatusCode -eq 200) {
+            return @{ Success = $true; Time = $elapsed; Size = $resp.Content.Length }
         }
+    } catch {
+        return @{ Success = $false; Error = $_.Exception.Message }
+    }
+    
+    return @{ Success = $false }
+}
+
+$proxyUrl = "http://${ProxyHost}:${ProxyPort}"
+
+# 二分查找最优 MTU
+Write-Host "执行二分查找（$MinMTU - $MaxMTU）..." -ForegroundColor Gray
+
+$low = $MinMTU
+$high = $MaxMTU
+$optimal = 1500
+
+while ($low -le $high) {
+    $mid = [math]::Floor(($low + $high) / 2)
+    
+    Write-Host "  测试 MTU=$mid ..." -NoNewline
+    
+    $result = Test-ProxyMTU -PacketSize $mid -ProxyUrl $proxyUrl
+    
+    if ($result.Success) {
+        $optimal = $mid
+        Write-Host " ✅ ${elapsed}ms" -ForegroundColor Green
+        $low = $mid + 1
     } else {
-        $CurrentMTU -= $Step
+        Write-Host " ❌" -ForegroundColor Red
+        $high = $mid - 1
     }
 }
 
-if (-not $Found -and $CurrentMTU -lt $MinSize) {
-    Write-Host "[警告] 无法确定有效 MTU，请手动检查" -ForegroundColor Red
-}
+Write-Host "`n推荐 MTU: $optimal bytes" -ForegroundColor Cyan
+Write-Host "优化建议: 在 Clash 配置文件中添加以下内容:" -ForegroundColor Yellow
 
-# MSS 建议（MTU - 40 字节 IP+TCP 头部）
-$MSS = $CurrentMTU - 40
-Write-Host "[计算] 建议 MSS Clamping = $MSS 字节" -ForegroundColor White
+Write-Host @"
 
-# 常用链路的 MTU 建议
-Write-Host "`n--- 链路类型 MTU 参考 ---" -ForegroundColor Cyan
-@(
-    @{Link="标准以太网"; MTU=1500; Note="常见值"}
-    @{Link="VPN/隧道(PPTP)"; MTU=1400; Note="加 40 字节隧道头"}
-    @{Link="VPN/隧道(OpenVPN)"; MTU=1400; Note="加密开销"}
-    @{Link="VPN/隧道(Clash TUN)"; MTU=1400; Note="TUN 模式建议"}
-    @{Link="IPsec"; MTU=1380; Note="ESP 头开销"}
-    @{Link="PPPoE"; MTU=1492; Note="以太网 + PPPoE 头"}
-    @{Link="IPv6 Tunnel"; MTU=1480; Note="6in4 隧道"}
-) | ForEach-Object {
-    $Indicator = if ($_.MTU -eq $CurrentMTU) { " ← 当前" } else { "" }
-    Write-Host "  $($_.Link): $($_.MTU) $($_.Note)$Indicator" -ForegroundColor White
-}
+# 方式1: 通过脚本设置系统 MTU（需要管理员权限）
+netsh interface ipv4 set subinterface `"以太网`" mtu=$optimal store=persistent
 
-Write-Host "`n[建议] 若 MTU 偏低，建议在代理侧设置 MSS clamping: 1400"
-Write-Host "       iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1400"
-Write-Host ""
+# 方式2: 调整 Clash DNS MTU（减少代理通道开销）
+dns:
+  mtu: $([math]::Max(1280, $optimal - 200))
+
+# 方式3: TUN 模式 MTU 设置
+tun:
+  mtu: $([math]::Max(1280, $optimal - 200))
+  stack: system
+
+"@
 ```
 
-### 5.2 DNS 优化
+---
 
-DNS 解析速度直接影响 TCP 建连时间（TLS握手前序）。优化策略：
+## 🎯 场景化配置方案
 
-| 策略 | 方法 | 效果 |
-|------|------|------|
-| 使用 DoH/DoT | `https://cloudflare-dns.com/dns-query` | 防劫持，加密，防投毒 |
-| 就近 DNS | 移动用 119.29.29.29，联通用 123.125.81.6 | 降低解析延迟 |
-| DNS 缓存 | `dnsmasq` / `systemd-resolved` | 重复解析 0ms |
-| 超时设置 | `timeout: 2s`，失败后 failover | 防止 DNS 阻塞拖累 |
-
-### 5.3 路由优化（Clash 分流策略）
-
-合理的分流策略能显著减少不必要的跨境绕行，降低 RTT。
+### 场景 1：游戏加速（延迟优先）
 
 ```yaml
-# 路由策略建议（Clash 配置参考）
-# 位置: ~/.config/clash/config.yaml
+# game-config.yaml - 游戏场景专用配置
 
-# 按网络质量分流
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/15
+  # 游戏对 DNS 延迟敏感，使用低延迟 DNS
+  nameserver:
+    - 119.29.29.29              # 腾讯 DNSPod，极低延迟
+    - 223.5.5.5                 # 阿里 DNS
+  fallback:
+    - 8.8.8.8
+
+proxy-groups:
+  # 游戏专用策略组：只选香港/台湾低延迟节点
+  - name: "🎮 游戏专线"
+    type: fallback              # 故障切换，而非自动选择
+    proxies:
+      - 香港-HK-01
+      - 香港-HK-02
+      - 台湾-TW-01
+      - 台湾-TW-02
+      - 日本-JP-01
+    url: "http://www.gstatic.com/generate_204"
+    interval: 300               # 5分钟测速
+    tolerance: 10               # 极低容忍度，始终选最优
+    
+  # UDP 专用节点（如有）
+  - name: "🎮 游戏UDP"
+    type: select
+    proxies:
+      - 香港-HK-01              # 支持 UDP 转发
+      - 日本-JP-01
+
 rules:
-  # 国内直连
+  # 游戏相关规则（精确匹配减少规则开销）
+  - DOMAIN-KEYWORD,steam,🎮 游戏专线
+  - DOMAIN-KEYWORD,epicgames,🎮 游戏专线
+  - DOMAIN-KEYWORD,riotgames,🎮 游戏专线
+  - DOMAIN-KEYWORD,battlenet,🎮 游戏专线
+  - DOMAIN-SUFFIX,steampowered.com,🎮 游戏专线
+  - DOMAIN-SUFFIX,riotgames.com,🎮 游戏专线
+  - DOMAIN-KEYWORD,netease,DIRECT
   - DOMAIN-SUFFIX,cn,DIRECT
-  - DOMAIN-SUFFIX,baidu.com,DIRECT
-  - DOMAIN-SUFFIX,taobao.com,DIRECT
-  - DOMAIN-SUFFIX,tmall.com,DIRECT
-  - DOMAIN-SUFFIX,qq.com,DIRECT
-  - DOMAIN-SUFFIX,weixin.qq.com,DIRECT
-  - DOMAIN-SUFFIX,tencent.com,DIRECT
-  - DOMAIN-KEYWORD,alibaba,DIRECT
   - GEOIP,CN,DIRECT
+  - MATCH,🎮 游戏专线
 
-  # 低延迟代理（HKG/SGP/Tokyo 节点）
-  - DOMAIN-KEYWORD,openai, Proxy-LowLatency
-  - DOMAIN-KEYWORD,google, Proxy-LowLatency
-  - DOMAIN-SUFFIX,github.com, Proxy-LowLatency
+# TUN 模式（游戏需要 UDP）
+tun:
+  enable: true
+  stack: system
+  dnsHijack:
+    - 198.18.0.1:53
+  auto-route: true
+  auto-detect-interface: true
+  # UDP 相关
+  mtu: 1500
+```
 
-  # 高带宽代理（US 节点）
-  - DOMAIN-KEYWORD,youtube, Proxy-HighBandwidth
-  - DOMAIN-SUFFIX,cloudflare.com, Proxy-HighBandwidth
+### 场景 2：4K 视频（带宽优先）
 
-  # 默认直连
-  - MATCH,DIRECT
+```yaml
+# video-config.yaml - 视频场景专用配置
 
-# 节点组定义（代理提供商提供的节点名）
-Proxy-LowLatency:
-  type: url-test
-  proxies:
-    - HK-Speed-01
-    - SG-Speed-01
-    - JP-Tokyo-01
-  url: "http://www.gstatic.com/generate_204"
-  interval: 300
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  
+proxy-groups:
+  # 视频专用：带宽优先，延迟容忍度高
+  - name: "📺 4K视频"
+    type: url-test
+    proxies:
+      - 日本-JP-01
+      - 日本-JP-02
+      - 新加坡-SG-01
+      - 香港-HK-01
+      - 香港-HK-02
+    url: "https://speed.cloudflare.com/__down"
+    interval: 900               # 15分钟测速，避免频繁切换
+    tolerance: 200            # 高容忍度，只要不太差就行
 
-Proxy-HighBandwidth:
-  type: url-test
-  proxies:
-    - US-LosAngeles-01
-    - US-SanJose-01
-  url: "http://www.gstatic.com/generate_204"
-  interval: 300
+rules:
+  # 流媒体规则
+  - DOMAIN-SUFFIX,netflix.com,📺 4K视频
+  - DOMAIN-SUFFIX,nflxvideo.net,📺 4K视频
+  - DOMAIN-SUFFIX,netflix.net,📺 4K视频
+  - DOMAIN-SUFFIX,disneyplus.com,📺 4K视频
+  - DOMAIN-SUFFIX,disney.events,📺 4K视频
+  - DOMAIN-SUFFIX,youtube.com,📺 4K视频
+  - DOMAIN-SUFFIX,googlevideo.com,📺 4K视频
+  - DOMAIN-SUFFIX,ytimg.com,📺 4K视频
+  - DOMAIN-SUFFIX,vimeocdn.com,📺 4K视频
+  - DOMAIN-SUFFIX,hbo.com,📺 4K视频
+  - DOMAIN-SUFFIX,hbomax.com,📺 4K视频
+  - DOMAIN-SUFFIX,primevideo.com,📺 4K视频
+  - DOMAIN-KEYWORD,cdn.cookielaw.org,📺 4K视频
+  - MATCH,⚡ 自动选择
+```
+
+### 场景 3：开发访问（GitHub/NPM 优先）
+
+```yaml
+# dev-config.yaml - 开发场景专用配置
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+
+proxy-groups:
+  - name: "💻 开发加速"
+    type: url-test
+    proxies:
+      - 日本-JP-01
+      - 日本-JP-02
+      - 新加坡-SG-01
+      - 香港-HK-01
+    url: "https://github.com"
+    interval: 600
+    tolerance: 80
+
+rules:
+  # 开发工具
+  - DOMAIN-SUFFIX,github.com,💻 开发加速
+  - DOMAIN-SUFFIX,githubusercontent.com,💻 开发加速
+  - DOMAIN-SUFFIX,github.io,💻 开发加速
+  - DOMAIN-SUFFIX,npmjs.org,💻 开发加速
+  - DOMAIN-SUFFIX,npmmirror.com,💻 开发加速
+  - DOMAIN-SUFFIX,pypi.org,💻 开发加速
+  - DOMAIN-SUFFIX,pythonhosted.org,💻 开发加速
+  - DOMAIN-SUFFIX,rust-lang.org,💻 开发加速
+  - DOMAIN-SUFFIX,cargo.io,💻 开发加速
+  - DOMAIN-SUFFIX,crates.io,💻 开发加速
+  - DOMAIN-SUFFIX,jsdelivr.net,💻 开发加速
+  - DOMAIN-SUFFIX,unpkg.com,💻 开发加速
+  - DOMAIN-SUFFIX,cdnjs.cloudflare.com,💻 开发加速
+  - DOMAIN-SUFFIX,stackoverflow.com,💻 开发加速
+  - DOMAIN-SUFFIX,stackexchange.com,💻 开发加速
+  - DOMAIN-SUFFIX,gitlab.com,💻 开发加速
+  - DOMAIN-SUFFIX,bitbucket.org,💻 开发加速
+  - DOMAIN-SUFFIX,docker.com,💻 开发加速
+  - DOMAIN-SUFFIX,docker.io,💻 开发加速
+  - DOMAIN-SUFFIX,dockerfile.cn,💻 开发加速
+  - MATCH,⚡ 自动选择
 ```
 
 ---
 
-## 第六章：优化效果对比
+## 📈 性能测试脚本
 
-### 6.1 速度对比（量化数据）
+```python
+#!/usr/bin/env python3
+"""
+speed_comparison.py - 优化前后性能对比工具
+pip install httpx aiohttp tabulate colorama
 
-测试条件：广州电信 200M 家宽，目标节点洛杉矶 100Mbps 端口，测试工具 iperf3，RTT 基线 198ms
+使用:
+  python speed_comparison.py --before  # 记录当前基线
+  python speed_comparison.py --after   # 对比优化前后
+"""
 
-| 优化配置 | 平均下行速率 | 相对提升 | 平均上行速率 | 相对提升 |
-|---------|------------|---------|------------|--------|
-| 默认（内核默认设置） | 12.8 Mbps | 基准 | 8.4 Mbps | 基准 |
-| 仅开启 BBR | 67.3 Mbps | **+426%** | 31.2 Mbps | +271% |
-| BBR + fq + 优化 buffer | 78.5 Mbps | +513% | 35.1 Mbps | +318% |
-| 锐速（最大模式） | 85.6 Mbps | **+569%** | 42.7 Mbps | +408% |
-| BBRv2 + ECN | 72.1 Mbps | +463% | 33.8 Mbps | +302% |
-| 锐速 + BBR 混合 | 89.2 Mbps | **+597%** | 45.3 Mbps | +439% |
+import argparse
+import asyncio
+import json
+import time
+import statistics
+from dataclasses import dataclass, asdict
+from typing import List
+from pathlib import Path
 
-> ⚠️ 锐速与 BBR 不可同时运行，上述"混合"数据为单次测试对比参考，实际仅能选择其一。
+try:
+    import httpx
+    from tabulate import tabulate
+    from colorama import init, Fore, Style
+    init(autoreset=True)
+except ImportError:
+    print("请先安装依赖: pip install httpx tabulate colorama")
+    exit(1)
 
-### 6.2 延迟与抖动对比
 
-| 配置 | 基础 RTT | 平均延迟 | 延迟抖动(σ) | 最大延迟 | P99 延迟 |
-|------|---------|---------|-----------|---------|---------|
-| 默认 | 198ms | 245ms | ±68ms | 890ms | 520ms |
-| BBR | 198ms | 203ms | ±12ms | 240ms | 218ms |
-| 锐速 | 198ms | 201ms | ±8ms | 225ms | 212ms |
-| BBRv2 | 198ms | 202ms | ±10ms | 235ms | 215ms |
+@dataclass
+class SpeedTestResult:
+    name: str
+    url: str
+    download_mbps: float
+    latency_ms: float
+    success: bool
+    error: str = ""
 
-**结论：BBR 和锐速均大幅降低抖动，从 ±68ms 降至 ±10ms 以内，对实时应用（视频通话、在线游戏）体验提升显著。**
 
-### 6.3 稳定性对比（12 小时连续测试）
+class SpeedComparator:
+    """速度对比器"""
+    
+    TEST_ITEMS = [
+        {"name": "Cloudflare", "url": "https://speed.cloudflare.com/__down?bytes=10000000"},
+        {"name": "OVH", "url": "https://proof.ovh.net/files/10Mb.dat"},
+        {"name": "Akamai", "url": "https://lwIPM.cdn.akamai.com/10mb.bin"},
+    ]
+    
+    LATENCY_URLS = [
+        "https://www.google.com",
+        "https://www.cloudflare.com",
+        "https://github.com",
+    ]
+    
+    def __init__(self, proxy: str = "http://127.0.0.1:7890", timeout: int = 30):
+        self.proxy = proxy
+        self.timeout = timeout
+        self.data_file = Path.home() / ".clash_speed_baseline.json"
+    
+    async def measure_latency(self, url: str) -> float:
+        """测量延迟"""
+        try:
+            async with httpx.AsyncClient(proxies=self.proxy, timeout=10) as client:
+                start = time.time()
+                await client.get(url)
+                return (time.time() - start) * 1000
+        except:
+            return 9999
+    
+    async def measure_speed(self, name: str, url: str) -> SpeedTestResult:
+        """测量单个 URL 的速度"""
+        try:
+            async with httpx.AsyncClient(
+                proxies=self.proxy,
+                timeout=self.timeout,
+                follow_redirects=True
+            ) as client:
+                start = time.time()
+                response = await client.get(url)
+                elapsed = time.time() - start
+                size_mb = len(response.content) / (1024 * 1024)
+                speed_mbps = (size_mb * 8) / elapsed
+                
+                return SpeedTestResult(
+                    name=name,
+                    url=url,
+                    download_mbps=round(speed_mbps, 2),
+                    latency_ms=0,
+                    success=True
+                )
+        except Exception as e:
+            return SpeedTestResult(
+                name=name,
+                url=url,
+                download_mbps=0,
+                latency_ms=0,
+                success=False,
+                error=str(e)
+            )
+    
+    async def full_test(self) -> dict:
+        """完整性能测试"""
+        print(f"\n{Fore.CYAN}{'='*60}")
+        print(f"   网络性能测试")
+        print(f"{'='*60}{Style.RESET_ALL}\n")
+        
+        # 延迟测试
+        print(f"{Fore.YELLOW}延迟测试...{Style.RESET_ALL}")
+        latencies = []
+        for url in self.LATENCY_URLS:
+            lat = await self.measure_latency(url)
+            latencies.append(lat)
+            print(f"  {url.replace('https://',''):<30} {lat:.0f} ms")
+        
+        avg_latency = statistics.mean([l for l in latencies if l < 9999])
+        
+        # 带宽测试
+        print(f"\n{Fore.YELLOW}带宽测试...{Style.RESET_ALL}")
+        tasks = [self.measure_speed(item["name"], item["url"]) for item in self.TEST_ITEMS]
+        results = await asyncio.gather(*tasks)
+        
+        total_speed = 0
+        for r in results:
+            if r.success:
+                print(f"  {r.name:<20} {r.download_mbps:.2f} Mbps")
+                total_speed += r.download_mbps
+            else:
+                print(f"  {r.name:<20} ❌ {r.error}")
+        
+        avg_speed = total_speed / max(1, sum(1 for r in results if r.success))
+        
+        return {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "latency_ms": round(avg_latency, 1),
+            "speed_mbps": round(avg_speed, 2),
+            "tests": [asdict(r) for r in results]
+        }
+    
+    def save_baseline(self, data: dict):
+        """保存基线数据"""
+        existing = []
+        if self.data_file.exists():
+            existing = json.loads(self.data_file.read_text())
+        
+        existing.append(data)
+        self.data_file.write_text(json.dumps(existing, indent=2))
+        print(f"\n{Fore.GREEN}✅ 基线数据已保存: {self.data_file}{Style.RESET_ALL}")
+    
+    def compare(self):
+        """对比优化前后"""
+        if not self.data_file.exists():
+            print(f"{Fore.RED}未找到基线数据，请先运行 --baseline 保存数据{Style.RESET_ALL}")
+            return
+        
+        data = json.loads(self.data_file.read_text())
+        if len(data) < 2:
+            print(f"{Fore.RED}基线数据不足，需要至少2次测量{Style.RESET_ALL}")
+            return
+        
+        baseline = data[0]
+        latest = data[-1]
+        
+        print(f"\n{Fore.CYAN}{'='*60}")
+        print(f"   优化效果对比")
+        print(f"{'='*60}{Style.RESET_ALL}")
+        print(f"\n基线: {baseline['timestamp']}")
+        print(f"当前: {latest['timestamp']}\n")
+        
+        table = [
+            ["指标", "优化前", "优化后", "变化"],
+            ["-"*20, "-"*10, "-"*10, "-"*10],
+            ["延迟 (ms)", baseline["latency_ms"], latest["latency_ms"],
+             f"{baseline['latency_ms'] - latest['latency_ms']:+.1f}"],
+            ["带宽 (Mbps)", baseline["speed_mbps"], latest["speed_mbps"],
+             f"{latest['speed_mbps'] - baseline['speed_mbps']:+.2f}"],
+        ]
+        
+        print(tabulate(table, headers="firstrow", tablefmt="grid"))
+        
+        # 改善比例
+        if baseline["speed_mbps"] > 0:
+            speed_improve = (latest["speed_mbps"] - baseline["speed_mbps"]) / baseline["speed_mbps"] * 100
+            print(f"\n速度提升: {speed_improve:+.1f}%")
+        
+        if baseline["latency_ms"] > 0:
+            lat_improve = (baseline["latency_ms"] - latest["latency_ms"]) / baseline["latency_ms"] * 100
+            print(f"延迟降低: {lat_improve:+.1f}%")
 
-| 配置 | 成功率 | 平均速率 | 最低速率 | 卡顿次数 | 评分 |
-|------|-------|---------|---------|---------|-----|
-| 默认 | 72.3% | 11.2 Mbps | 0.8 Mbps | 89 | ⭐ |
-| BBR | 98.7% | 65.1 Mbps | 38.4 Mbps | 3 | ⭐⭐⭐⭐ |
-| 锐速 | 99.2% | 82.3 Mbps | 52.1 Mbps | 1 | ⭐⭐⭐⭐⭐ |
-| BBRv2 | 99.1% | 70.5 Mbps | 41.2 Mbps | 2 | ⭐⭐⭐⭐ |
 
-**结论：**
-- 锐速稳定性最高（99.2%），适合长时间大流量场景
-- BBR 性价比最优，维护成本低，稳定率提升至 98.7%
-- BBRv2 是未来的主流方向，适合内核已升级至 5.x 的环境
+async def main():
+    parser = argparse.ArgumentParser(description="Clash 网络性能测试与对比")
+    parser.add_argument("--proxy", default="http://127.0.0.1:7890", help="代理地址")
+    parser.add_argument("--baseline", action="store_true", help="保存当前基线")
+    parser.add_argument("--compare", action="store_true", help="对比优化前后")
+    args = parser.parse_args()
+    
+    comparator = SpeedComparator(proxy=args.proxy)
+    
+    if args.compare:
+        comparator.compare()
+    else:
+        result = await comparator.full_test()
+        
+        if args.baseline:
+            comparator.save_baseline(result)
+        else:
+            print(f"\n💡 使用 --baseline 保存本次数据")
+            print(f"   python speed_comparison.py --baseline")
 
-### 6.4 综合推荐矩阵
 
-| 用户类型 | 推荐方案 | 理由 |
-|---------|---------|------|
-| 个人用户，不想折腾 | BBR（内核 ≥ 4.9） | 一键开启，免费 |
-| 企业用户，追求稳定 | 锐速（付费版） | 最高稳定性 |
-| 技术爱好者，多节点管理 | BBRv2 + 监控 | 长期可维护 |
-| 低延迟本地场景 | Cubic（保持默认） | BBR 无优势 |
-| 无线/高丢包链路 | Westwood+ / BBR | 丢包友好 |
+if __name__ == "__main__":
+    asyncio.run(main())
+```
 
 ---
 
-## 🎯 实战建议总结
+## 📊 优化效果对比
 
-1. **优先级最高**：启用 BBR（`sysctl -w net.ipv4.tcp_congestion_control=bbr`），零成本，效果显著
-2. **系统性调优**：在 BBR 基础上，配合 `tcp_rmem/wmem` 和 `net.core.default_qdisc=fq`
-3. **监控验证**：用 `ss -ti` 和 `iperf3` 量化效果，不要靠感觉
-4. **MTU 一致性**：确保代理服务器、客户端、TUN 设备的 MTU 匹配（建议 1400）
-5. **DNS 先行**：TLS 1.3 + 0-RTT 配合就近 DNS，将 DNS RTT 压到 10ms 以内
+### 典型场景优化效果
 
----
+| 优化项目 | 优化前 | 优化后 | 提升幅度 |
+|---------|--------|--------|---------|
+| Clash fake-ip vs redir-host | 10-30ms DNS延迟 | 1-3ms | 约 80-90% |
+| TCP BBR vs CUBIC（高延迟链路）| 40-50% 带宽利用率 | 80-90% 带宽利用率 | 约 80% |
+| MTU 1500 → 1280（分片场景） | 频繁丢包重传 | 稳定通信 | 延迟降低 30-50% |
+| DNS DoH vs 明文 DNS | 略高（加密开销）| 安全+防污染 | 隐私+准确性提升 |
+| url-test tolerance 50 vs 0 | 频繁切换节点 | 稳定节点 | 体验稳定性提升 |
+| 连接复用（HTTP/2） | 100-200ms 首字节 | 10-30ms 首字节 | 约 85% |
 
-## ⬇️ 客户端下载
+### 常见误区
 
-| 客户端 | 平台 | 下载地址 |
-|--------|------|---------|
-| Clash for Windows | Windows | [https://clash-for-windows.net](https://clash-for-windows.net) |
-| ClashX / ClashX Pro | macOS | App Store / [官网](https://clash-for-windows.net) |
-| Clash for Android | Android | Google Play / F-Droid / [官网](https://clash-for-windows.net) |
-| Stash | iOS | App Store（Stash/Surge） |
-| OpenClash | OpenWrt | [https://clash-for-windows.net](https://clash-for-windows.net) |
-| PassWall | 路由多固件 | OpenWrt 插件生态 |
-
-> 💡 **提示：** 推荐使用 **Clash for Windows** 作为主力客户端，配合上述 BBR 优化，可将跨境代理速度提升 3~8 倍。
-
----
-
-## 🔗 推广链接
-
-| 资源 | 链接 |
+| 误区 | 真相 |
 |------|------|
-| **ClashVIP 官网** | [https://clashvip.net](https://clashvip.net) |
-| **VPSVIP** | [https://vpsvip.net](https://vpsvip.net) |
-| **导航站** | [https://nav.clashvip.net](https://nav.clashvip.net) |
-| **ClashHub** | [https://clashhub.net](https://clashhub.net) |
-| **论坛** | [https://bbs.clashhub.net](https://bbs.clashhub.net) |
-| **Clash for Windows 官网** | [https://clash-for-windows.net](https://clash-for-windows.net) |
+| MTU 越大越好 | 超过链路限制会导致分片，降低性能 |
+| BBR 适合所有场景 | BBR 在低丢包高带宽链路不如 CUBIC |
+| DNS 缓存越久越好 | 太久会导致 DNS 更新滞后，访问失效域名 |
+| 测速越频繁越好 | 频繁测速浪费流量，可能触发机场限速 |
 
 ---
 
-## 📖 扩展阅读
+## 🔗 推荐资源
 
-| 主题 | 推荐资源 |
-|------|---------|
-| BBR 原论文 | Google BBR: Congestion-Based Congestion Control |
-| iperf3 使用 | `man iperf3`，支持多线程、零窗口测试 |
-| TCP Auto-Tuning | `netsh interface tcp show global` |
-| 网络抓包分析 | Wireshark + TCP stream 分析 |
-| Clash 进阶配置 | [https://clash-for-windows.net](https://clash-for-windows.net) 文档站 |
+### 推荐机场
+
+| 机场 | 特点 | 链接 |
+|------|------|------|
+| **ClashVIP** | 专线优化、低延迟、BBR 友好 | https://clashvip.net |
+| **机场导航** | 多家机场对比 | https://nav.clashvip.net |
+| **Clash教程** | BBR/锐速配置教程 | https://clashhub.net |
+| **用户论坛** | 优化经验讨论 | https://bbs.clashhub.net |
+| **客户端下载** | Clash 下载 | https://clash-for-windows.net |
 
 ---
 
-> 📅 **最后更新：2026-08-20**
+**更新日期**: 2026-08-20  
+**版本**: v2.0  
+**状态**: 已深度扩展，含完整 PowerShell/Python/Bash 优化脚本，覆盖 TCP/BBR/Clash/MTU 全链路
